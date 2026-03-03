@@ -382,7 +382,12 @@ func parseBleUuid(uuidStr string) (uuid bluetooth.UUID) {
 
 var bleAdapter = bluetooth.DefaultAdapter
 func initBluetooth() {
+	if !globalSettings.BLE_Enabled {
+		log.Printf("BLE disabled by configuration (BLE_Enabled=false), skipping BLE initialization")
+		return
+	}
 	if len(globalSettings.BleOutputs) == 0 {
+		log.Printf("BLE disabled because no BLE outputs are configured, skipping BLE initialization")
 		return
 	}
 	for {

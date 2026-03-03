@@ -14,6 +14,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"strconv"
@@ -141,6 +142,9 @@ var gpsTimeOffsetPpsMs = 100.0 * time.Millisecond
 var serialConfig *serial.Config
 var serialPort *serial.Port
 
+var ubloxConfiguredDevice string
+var ubloxConfiguredBaud int
+
 var readyToInitGPS bool //TODO: replace with channel control to terminate goroutine when complete
 
 var Satellites map[string]SatelliteInfo
@@ -220,6 +224,13 @@ func logChipConfig(line1 string, chip string, device string, baudrate int, appen
 	msg := "GPS - chip: %s, device: %s, baudrate: %d"
 	if(append != "") { msg += ", " + append}
 	logInf(msg, chip, device, baudrate)
+}
+
+func isUARTGPSDevice(device string) bool {
+	if strings.HasPrefix(device, "/dev/ttyAMA") || strings.HasPrefix(device, "/dev/ttyS") {
+		return true
+	}
+	return device == "/dev/serial0" || device == "/dev/serial1"
 }
 
 
@@ -335,7 +346,23 @@ func initGPSSerial() bool {
 		log.Printf("GPS - serial port/baudrate detection err: %s\n", err.Error())
 		return false
 	}
+	openedBaudRate := 0
+	if p != nil && p.Config != nil {
+		openedBaudRate = p.Config.Baud
+	}
+	if openedBaudRate > 0 {
+		logInf("GPS - serial opened at baud %d on %s (target baud %d)", openedBaudRate, device, targetBaudRate)
+	} else {
+		logInf("GPS - serial opened on %s (target baud %d)", device, targetBaudRate)
+	}
 	baudChanged := false
+	uartGPS := isUARTGPSDevice(device)
+	skipUbloxReconfigure := uartGPS && ubloxConfiguredDevice == device && ubloxConfiguredBaud == targetBaudRate
+	if uartGPS {
+		logInf("GPS - transport detected: UART (%s)", device)
+	} else {
+		logInf("GPS - transport detected: USB/other serial (%s)", device)
+	}
 
 	if isSirfIV {
 		log.Printf("Using SiRFIV config.\n")
@@ -365,7 +392,9 @@ func initGPSSerial() bool {
 		globalStatus.GPS_detected_type == GPS_TYPE_UBX9  	||
 		globalStatus.GPS_detected_type == GPS_TYPE_UBX10 	||
 		globalStatus.GPS_detected_type == GPS_TYPE_UBX_GEN ) {
-	
+		if skipUbloxReconfigure {
+			logInf("GPS - skipping repeated u-blox UBX reconfiguration on %s (already configured for baud %d)", device, targetBaudRate)
+		} else {
 
 		// Byte order for UBX configuration is little endian.
 
@@ -430,8 +459,16 @@ func initGPSSerial() bool {
 		cfg[9] = byte((bdrt >> 8) & 0xFF)
 		cfg[8] = byte(bdrt & 0xFF)
 
-		// inProtoMask. NMEA and UBX. Little endian.
-		cfg[12] = 0x03
+		// inProtoMask. Little endian.
+		// UART: NMEA only to avoid UBX binary responses after init.
+		// USB: keep NMEA+UBX input for compatibility with existing workflows.
+		if uartGPS {
+			cfg[12] = 0x02
+			logInf("GPS - u-blox UART protocol mode: NMEA-only input/output (inProtoMask=0x02, outProtoMask=0x02)")
+		} else {
+			cfg[12] = 0x03
+			logInf("GPS - u-blox USB/other protocol mode: NMEA output, NMEA+UBX input (inProtoMask=0x03, outProtoMask=0x02)")
+		}
 		cfg[13] = 0x00
 
 		// outProtoMask. NMEA. Little endian.
@@ -452,6 +489,7 @@ func initGPSSerial() bool {
 		baudrates = append([]int{targetBaudRate}, baudrates...)
 		baudChanged = true
 		logDbg("GPS - finished writing u-blox GPS config to %s. Opening port to test connection.\n", device)
+		}
 	} else if globalStatus.GPS_detected_type == GPS_TYPE_SOFTRF_DONGLE {
 		p.Write([]byte("@GNS 0x7\r\n")) // enable SBAS
 		time.Sleep(250* time.Millisecond) // Otherwise second command doesn't seem to work?
@@ -469,9 +507,25 @@ func initGPSSerial() bool {
 			logErr("GPS - serial port err: %s\n", err.Error())
 			return false
 		}
+		if p != nil && p.Config != nil {
+			logInf("GPS - serial re-opened at configured baud %d on %s", p.Config.Baud, device)
+		} else {
+			logInf("GPS - serial re-opened on %s after baud reconfigure", device)
+		}
 	}
 
 	serialPort = p
+	if (
+		globalStatus.GPS_detected_type == GPS_TYPE_UBX6or7  ||
+		globalStatus.GPS_detected_type == GPS_TYPE_UBX8   	||
+		globalStatus.GPS_detected_type == GPS_TYPE_UBX9   	||
+		globalStatus.GPS_detected_type == GPS_TYPE_UBX10  	||
+		globalStatus.GPS_detected_type == GPS_TYPE_UBX_GEN ) {
+		if uartGPS {
+			ubloxConfiguredDevice = device
+			ubloxConfiguredBaud = targetBaudRate
+		}
+	}
 
 	for _, tracker := range trackerDrivers {
 		tracker.initNewConnection(serialPort)
@@ -1946,32 +2000,81 @@ func gpsSerialReader() {
 	readyToInitGPS = false //TODO: replace with channel control to terminate goroutine when complete
 
 	i := 0 //debug monitor
-	scanner := bufio.NewScanner(serialPort)
-	for scanner.Scan() && globalStatus.GPS_connected && globalSettings.GPS_Enabled {
-		i++
-		if globalSettings.DEBUG && i%100 == 0 {
-			log.Printf("gpsSerialReader() scanner loop iteration i=%d\n", i) // debug monitor
+	reader := bufio.NewReader(serialPort)
+	pending := ""
+	reassembledNMEA := 0
+	trimmedPending := 0
+	reassemblyNoticeShown := false
+	for globalStatus.GPS_connected && globalSettings.GPS_Enabled {
+		hadPending := len(pending) > 0
+		s, err := reader.ReadString('\n')
+		if err != nil {
+			if err == io.EOF || os.IsTimeout(err) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
+				if len(s) == 0 {
+					continue
+				}
+			} else {
+				log.Printf("gpsSerialReader() read error: %s\n", err.Error())
+				break
+			}
 		}
 
-		s := scanner.Text()
-		// Split the line into individual NMEA messages
-		messages := strings.Split(s, "$")
-		for _, msg := range messages {
-			if len(msg) == 0 {
-				continue
+		if len(s) == 0 {
+			continue
+		}
+
+		pending += s
+
+		for {
+			lineEnd := strings.IndexByte(pending, '\n')
+			if lineEnd < 0 {
+				if len(pending) > 8192 {
+					trimmedPending++
+					log.Printf("GPS - pending NMEA buffer exceeded 8192 bytes; trimming buffer (count=%d)", trimmedPending)
+					if idx := strings.LastIndex(pending, "$"); idx >= 0 {
+						pending = pending[idx:]
+					} else {
+						pending = ""
+					}
+				}
+				break
 			}
-			// Add back the $ prefix that was removed by Split
-			msg = "$" + msg
-			
-			if !processNMEALine(msg) {
-				if globalSettings.DEBUG {
-					fmt.Printf("processNMEALine() exited early -- %s\n", msg)
+
+			line := pending[:lineEnd+1]
+			pending = pending[lineEnd+1:]
+			if hadPending {
+				reassembledNMEA++
+				if !reassemblyNoticeShown || reassembledNMEA%100 == 0 {
+					logInf("GPS - reassembled split NMEA sentence across serial reads (count=%d)", reassembledNMEA)
+					reassemblyNoticeShown = true
+				}
+				hadPending = false
+			}
+
+			i++
+			if globalSettings.DEBUG && i%100 == 0 {
+				log.Printf("gpsSerialReader() scanner loop iteration i=%d\n", i) // debug monitor
+			}
+
+			// Split the line into individual NMEA messages
+			messages := strings.Split(line, "$")
+			for idx, msg := range messages {
+				if idx == 0 && !strings.HasPrefix(line, "$") {
+					continue
+				}
+				if len(msg) == 0 {
+					continue
+				}
+				// Add back the $ prefix that was removed by Split
+				msg = "$" + msg
+
+				if !processNMEALine(msg) {
+					if globalSettings.DEBUG {
+						fmt.Printf("processNMEALine() exited early -- %s\n", msg)
+					}
 				}
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		log.Printf("reading standard input: %s\n", err.Error())
 	}
 
 	if globalSettings.DEBUG {
